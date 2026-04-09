@@ -4,13 +4,18 @@ const { Client } = require('tdl');
 const { TDLib } = require('tdl-tdlib-addon');
 const { getTdjson } = require('prebuilt-tdlib');
 const tdl = require('tdl');
+const PING_TIMEOUT = 5; // 5 seconds
+const LOG_VERBOSITY = 0;  // TDLib log verbosity level
 
+
+// ? Is that a gpt moment or why we fallback to system
 // Configure tdl to use prebuilt TDLib
 try {
-  tdl.configure({ tdjson: getTdjson() });
+  tdl.configure({ tdjson: getTdjson(), verbosityLevel: LOG_VERBOSITY, });
 } catch (error) {
   // If prebuilt-tdlib fails, try system library
   // This allows fallback to system-installed TDLib
+  console.warn('Warning: prebuilt-tdlib not found or failed to load. Falling back to system TDLib. This may cause issues if TDLib is not properly installed.');
 }
 
 // Parse command line arguments
@@ -20,27 +25,49 @@ const proxyArg = args.find(arg => arg !== '--debug');
 
 // Parse proxy URL from tg:// or https://t.me/proxy format
 function parseProxyUrl(url) {
-  const tgPattern = /^tg:\/\/proxy\?/;
-  const httpsPattern = /^https?:\/\/(www\.)?t\.me\/proxy\?/;
-  
-  if (!tgPattern.test(url) && !httpsPattern.test(url)) {
-    throw new Error('Invalid proxy URL format');
+  // support mtproto: tg://proxy?server=... or https://t.me/proxy?server=...&secret=...
+  const mtprotoTg = /^tg:\/\/proxy\?/;
+  const mtprotoHttp = /^https?:\/\/(www\.)?t\.me\/proxy\?/;
+  // support socks: https://t.me/socks?server=... or tg://socks?server=...
+  const socksTg = /^tg:\/\/socks\?/;
+  const socksHttp = /^https?:\/\/(www\.)?t\.me\/socks\?/;
+
+  if (mtprotoTg.test(url) || mtprotoHttp.test(url)) {
+    const params = new URLSearchParams(url.split('?')[1]);
+    const server = params.get('server');
+    const port = parseInt(params.get('port'), 10);
+    const secret = params.get('secret');
+
+    if (!server || !port || !secret) {
+      throw new Error('Missing required parameters for MTProto proxy: server, port, or secret');
+    }
+
+    if (isNaN(port) || port < 1 || port > 65535) {
+      throw new Error('Invalid port number');
+    }
+
+    return { server, port, secret, proxyType: 'mtproto' };
   }
 
-  const params = new URLSearchParams(url.split('?')[1]);
-  const server = params.get('server');
-  const port = parseInt(params.get('port'), 10);
-  const secret = params.get('secret');
+  if (socksTg.test(url) || socksHttp.test(url)) {
+    const params = new URLSearchParams(url.split('?')[1]);
+    const server = params.get('server');
+    const port = parseInt(params.get('port'), 10);
+    // username/password may be provided under several names
+    const username = params.get('username') || params.get('user') || params.get('login') || params.get('bot') || null;
+    const password = params.get('password') || params.get('pass') || null;
 
-  if (!server || !port || !secret) {
-    throw new Error('Missing required parameters: server, port, or secret');
+    if (!server || !port) {
+      throw new Error('Missing required parameters for SOCKS proxy: server or port');
+    }
+    if (isNaN(port) || port < 1 || port > 65535) {
+      throw new Error('Invalid port number');
+    }
+
+    return { server, port, username, password, proxyType: 'socks5' };
   }
 
-  if (isNaN(port) || port < 1 || port > 65535) {
-    throw new Error('Invalid port number');
-  }
-
-  return { server, port, secret };
+  throw new Error('Invalid proxy URL format');
 }
 
 // Normalize secret: detect hex vs base64, decode, convert to hex
@@ -168,8 +195,11 @@ function extractErrorMessage(error) {
   return errorMsg;
 }
 
+// Whether this module is the main script
+const isMain = require.main === module;
+
 // Main verification function
-async function verifyProxy(server, port, hexSecret) {
+async function verifyProxy(server, port, hexSecret, options = {}) {
   // TDLib can add and ping proxies before authorization
   // We use placeholder values - actual auth is not needed for proxy operations
   
@@ -183,19 +213,20 @@ async function verifyProxy(server, port, hexSecret) {
   }
   
   // Create TDLib instance - it should find the DLL via tdl.configure()
-  const tdlib = new TDLib();
+  const tdlib = new TDLib();  // ? why not `tdl.createClient`
   const client = new Client(tdlib, {
     apiId: 12345,
     apiHash: '0123456789abcdef0123456789abcdef',
     useTestDc: false,
     databaseDirectory: './tdlib-db',
     filesDirectory: './tdlib-files',
+    verbosityLevel: LOG_VERBOSITY,
   });
 
   try {
     await client.connect();
     
-    if (debugMode) {
+    if (options.debug) {
       console.error(`[DEBUG] Connected to TDLib`);
       console.error(`[DEBUG] Server: ${server}`);
       console.error(`[DEBUG] Port: ${port}`);
@@ -206,43 +237,73 @@ async function verifyProxy(server, port, hexSecret) {
     // Add proxy
     let addProxyResult;
     try {
+      // Choose proxy type for TDLib
+      let typeObj;
+      if (options && options.proxyType === 'socks5') {
+        typeObj = {
+          _: 'proxyTypeSocks5',
+          username: options.username || '',
+          password: options.password || ''
+        };
+      } else {
+        typeObj = {
+          _: 'proxyTypeMtproto',
+          secret: hexSecret
+        };
+      }
+
       addProxyResult = await client.invoke({
         _: 'addProxy',
         server: server,
         port: port,
         enable: true,
-        type: {
-          _: 'proxyTypeMtproto',
-          secret: hexSecret
-        }
+        type: typeObj
       });
     } catch (error) {
       const errorMsg = extractErrorMessage(error);
       if (errorMsg.includes('INVALID_SECRET')) {
-        console.log('INVALID_SECRET');
-        process.exit(1);
+        if (isMain) {
+          console.log('INVALID_SECRET');
+          process.exit(1);
+        }
+        throw { exitCode: 1, output: 'INVALID_SECRET' };
       }
-      console.log(`NO: ${errorMsg}`);
-      if (debugMode) {
+
+      if (isMain) {
+        console.log(`NO: ${errorMsg}`);
+        if (options.debug) {
+          console.error(`[DEBUG] addProxy error:`, error);
+          if (error.response) {
+            console.error(`[DEBUG] TDLib response:`, JSON.stringify(error.response, null, 2));
+          }
+        }
+        process.exit(2);
+      }
+
+      if (options.debug) {
         console.error(`[DEBUG] addProxy error:`, error);
         if (error.response) {
           console.error(`[DEBUG] TDLib response:`, JSON.stringify(error.response, null, 2));
         }
       }
-      process.exit(2);
+
+      throw { exitCode: 2, output: `NO: ${errorMsg}`, error };
     }
 
-    if (debugMode) {
+    if (options.debug) {
       console.error(`[DEBUG] addProxy result:`, JSON.stringify(addProxyResult, null, 2));
     }
 
     if (addProxyResult._ !== 'proxy') {
       const errorMsg = extractErrorMessage({ response: addProxyResult });
-      console.log(`NO: addProxy failed - ${errorMsg}`);
-      if (debugMode) {
-        console.error(`[DEBUG] addProxy returned:`, JSON.stringify(addProxyResult, null, 2));
+      if (isMain) {
+        console.log(`NO: addProxy failed - ${errorMsg}`);
+        if (options.debug) {
+          console.error(`[DEBUG] addProxy returned:`, JSON.stringify(addProxyResult, null, 2));
+        }
+        process.exit(2);
       }
-      process.exit(2);
+      throw { exitCode: 2, output: `NO: addProxy failed - ${errorMsg}`, response: addProxyResult };
     }
 
     const proxyId = addProxyResult.id;
@@ -254,41 +315,74 @@ async function verifyProxy(server, port, hexSecret) {
     });
 
     const timeoutPromise = new Promise((_, reject) => {
-      setTimeout(() => reject(new Error('Timeout')), 15000); // 15 second timeout
+      setTimeout(() => reject(new Error('Timeout')), PING_TIMEOUT * 1000);
     });
 
     try {
+      const start = Date.now();
       const pingResult = await Promise.race([pingPromise, timeoutPromise]);
+      const delayMs = Date.now() - start;
       
-      if (debugMode) {
+      if (options.debug) {
         console.error(`[DEBUG] pingProxy result:`, JSON.stringify(pingResult, null, 2));
       }
 
       // pingProxy returns empty object on success
-      console.log('OK');
-      process.exit(0);
+      if (isMain) {
+        console.log(`OK ${delayMs}ms`);
+        process.exit(0);
+      }
+      return { exitCode: 0, output: 'OK', delay: delayMs };
     } catch (error) {
       const errorMsg = extractErrorMessage(error);
-      console.log(`NO: ${errorMsg}`);
-      if (debugMode) {
+      if (isMain) {
+        console.log(`NO: ${errorMsg}`);
+        if (options.debug) {
+          console.error(`[DEBUG] pingProxy error:`, error);
+          if (error.response) {
+            console.error(`[DEBUG] TDLib response:`, JSON.stringify(error.response, null, 2));
+          }
+        }
+        process.exit(2);
+      }
+
+      if (options.debug) {
         console.error(`[DEBUG] pingProxy error:`, error);
         if (error.response) {
           console.error(`[DEBUG] TDLib response:`, JSON.stringify(error.response, null, 2));
         }
       }
-      process.exit(2);
+
+      throw { exitCode: 2, output: `NO: ${errorMsg}`, error };
     }
   } catch (error) {
+    // If error is structured with exitCode, rethrow to be handled by caller
+    if (error && typeof error.exitCode === 'number') throw error;
+
     const errorMsg = extractErrorMessage(error);
-    
+
     // Check if it's a connection error to TDLib itself
-    if (error.message && (error.message.includes('tdjson') || error.message.includes('TDLib'))) {
-      console.log(`NO: TDLIB_ERROR: ${errorMsg}`);
-    } else {
-      console.log(`NO: ${errorMsg}`);
+    if (isMain) {
+      if (error.message && (error.message.includes('tdjson') || error.message.includes('TDLib'))) {
+        console.log(`NO: TDLIB_ERROR: ${errorMsg}`);
+      } else {
+        console.log(`NO: ${errorMsg}`);
+      }
+
+      if (options.debug) {
+        console.error(`[DEBUG] Error:`, error);
+        if (error.response) {
+          console.error(`[DEBUG] TDLib response:`, JSON.stringify(error.response, null, 2));
+        }
+        if (error.stack) {
+          console.error(`[DEBUG] Stack trace:`, error.stack);
+        }
+      }
+
+      process.exit(2);
     }
-    
-    if (debugMode) {
+
+    if (options.debug) {
       console.error(`[DEBUG] Error:`, error);
       if (error.response) {
         console.error(`[DEBUG] TDLib response:`, JSON.stringify(error.response, null, 2));
@@ -297,7 +391,8 @@ async function verifyProxy(server, port, hexSecret) {
         console.error(`[DEBUG] Stack trace:`, error.stack);
       }
     }
-    process.exit(2);
+
+    throw { exitCode: 2, output: `NO: ${errorMsg}`, error };
   } finally {
     try {
       await client.close();
@@ -336,46 +431,107 @@ async function main() {
   }
 
   if (!proxyUrl) {
-    console.error('Usage: node index.js [--debug] <proxy_url>');
-    console.error('   or: echo "<proxy_url>" | node index.js [--debug]');
-    process.exit(1);
+    const usageMsg = 'Usage: node index.js [--debug] <proxy_url>\n   or: echo "<proxy_url>" | node index.js [--debug]';
+    if (isMain) {
+      console.error('Usage: node index.js [--debug] <proxy_url>');
+      console.error('   or: echo "<proxy_url>" | node index.js [--debug]');
+      process.exit(1);
+    }
+    throw { exitCode: 1, output: usageMsg };
   }
 
   try {
-    const { server, port, secret } = parseProxyUrl(proxyUrl);
-    
+    const parsed = parseProxyUrl(proxyUrl);
+    const { server, port } = parsed;
+
     if (debugMode) {
       console.error(`[DEBUG] Parsed URL:`);
       console.error(`[DEBUG]   Server: ${server}`);
       console.error(`[DEBUG]   Port: ${port}`);
-      console.error(`[DEBUG]   Secret (raw): ${secret.substring(0, 50)}...`);
-      console.error(`[DEBUG]   Secret format: ${/^[0-9a-fA-F]+$/.test(secret) ? 'hex' : 'base64'}`);
+      if (parsed.proxyType === 'mtproto') {
+        console.error(`[DEBUG]   Secret (raw): ${parsed.secret.substring(0, 50)}...`);
+        console.error(`[DEBUG]   Secret format: ${/^[0-9a-fA-F]+$/.test(parsed.secret) ? 'hex' : 'base64'}`);
+      } else if (parsed.proxyType === 'socks5') {
+        console.error(`[DEBUG]   Proxy type: SOCKS5 username=${parsed.username ? '<redacted>' : '<none>'}`);
+      }
     }
 
-    const hexSecret = normalizeSecret(secret);
-    await verifyProxy(server, port, hexSecret);
-  } catch (error) {
-    if (error.message === 'INVALID_SECRET' || error.message.includes('INVALID_SECRET')) {
-      console.log('INVALID_SECRET');
-      if (debugMode) {
-        console.error(`[DEBUG] Error details:`, error.message);
-      }
-      process.exit(1);
+    let result;
+    if (parsed.proxyType === 'mtproto') {
+      const hexSecret = normalizeSecret(parsed.secret);
+      result = await verifyProxy(parsed.server, parsed.port, hexSecret, { debug: debugMode, proxyType: 'mtproto' });
+    } else if (parsed.proxyType === 'socks5') {
+      result = await verifyProxy(parsed.server, parsed.port, null, { debug: debugMode, proxyType: 'socks5', username: parsed.username, password: parsed.password });
     } else {
+      throw new Error('Unsupported proxy type');
+    }
+
+    if (!isMain) {
+      // verifyProxy returns structured success object in module mode
+      if (result && typeof result.exitCode === 'number') return result.exitCode;
+      return 0;
+    }
+  } catch (error) {
+    // If a structured error was thrown, handle it
+    if (error && typeof error.exitCode === 'number') {
+      if (isMain) {
+        if (error.output) console.log(error.output);
+        process.exit(error.exitCode);
+      }
+      return error.exitCode;
+    }
+
+    if (error.message === 'INVALID_SECRET' || (error.message && error.message.includes && error.message.includes('INVALID_SECRET'))) {
+      if (isMain) {
+        console.log('INVALID_SECRET');
+        if (debugMode) {
+          console.error(`[DEBUG] Error details:`, error.message);
+        }
+        process.exit(1);
+      }
+      return 1;
+    }
+
+    if (isMain) {
+      // Always show the error message in main (CLI) mode (not as a debug-only line)
+      console.error('Error:', error.message || error);
       if (debugMode) {
-        console.error(`[DEBUG] Error:`, error.message || error);
+        // In debug mode print full details as well
+        console.error(`[DEBUG] Error details:`, error);
       }
       console.log('NO');
       process.exit(2);
     }
+
+    return 2;
   }
 }
 
-main().catch((error) => {
-  if (debugMode) {
-    console.error(`[DEBUG] Unhandled error:`, error);
+// Programmatic helper: check a single proxy URL and return result
+async function checkProxy(proxyUrl, options = {}) {
+  const debug = !!options.debug;
+  const parsed = parseProxyUrl(proxyUrl);
+  if (parsed.proxyType === 'mtproto') {
+    const hexSecret = normalizeSecret(parsed.secret);
+    return await verifyProxy(parsed.server, parsed.port, hexSecret, { debug, proxyType: 'mtproto' });
   }
-  console.log('NO');
-  process.exit(2);
-});
+  if (parsed.proxyType === 'socks5') {
+    return await verifyProxy(parsed.server, parsed.port, null, { debug, proxyType: 'socks5', username: parsed.username, password: parsed.password });
+  }
+  throw new Error('Unsupported proxy type');
+}
+
+// Export main and helpers so other modules can call them programmatically
+module.exports = { main, checkProxy, PING_TIMEOUT };
+
+// If this file is executed directly, run main().
+if (require.main === module) {
+  main().catch((error) => {
+    if (debugMode) {
+      console.error(`[DEBUG] Unhandled error:`, error);
+    }
+    console.log('NO');
+    process.exit(2);
+  });
+}
 

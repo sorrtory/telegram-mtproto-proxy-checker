@@ -38,6 +38,12 @@ This will install:
 
 ### Basic Usage
 
+**Download proxy list to `proxies.txt` and create `working_proxies.txt` for valid proxies**
+```bash
+node check.js
+```
+
+
 **Command line argument:**
 ```bash
 node index.js "https://t.me/proxy?server=IP&port=PORT&secret=SECRET"
@@ -165,7 +171,11 @@ NO: CONNECTION_REFUSED: Proxy server refused the connection
 ### "Dynamic Loading Error: Win32 error 126"
 - Ensure `prebuilt-tdlib` package is installed: `npm install prebuilt-tdlib`
 - On Windows, the `tdjson.dll` will be automatically downloaded
+- On Linux with [nvm](https://github.com/nvm-sh/nvm) it couldn't find `libtdjson.so` without setting `LD_LIBRARY_PATH` like this:
 
+```bash
+export LD_LIBRARY_PATH="$(dirname "$(node -e 'console.log(require("prebuilt-tdlib").getTdjson())')"):$LD_LIBRARY_PATH"
+```
 ### "Cannot find module 'tdl'"
 - Run `npm install` to install all dependencies
 
