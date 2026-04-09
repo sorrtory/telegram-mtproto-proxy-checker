@@ -55,6 +55,7 @@ async function main() {
   const workingPath = path.join(__dirname, WORKING_OUTFILE);
   console.log(`Checking ${filePath} with ${total} proxies:`);
   console.log(`Note: This may take a while. Each proxy is pinged with a timeout of ${PING_TIMEOUT} seconds.`);
+  console.log(`Note: Scan will take less than ${Math.ceil((PING_TIMEOUT * total) / 60)} minutes`);
 
   let yesCount = 0;
 

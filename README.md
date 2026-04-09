@@ -43,6 +43,8 @@ This will install:
 node check.js
 ```
 
+> If it finds 0 proxies immediately, then most likely the `tdlib` is a problem. See [Troubleshooting](#troubleshooting) section.
+
 
 **Command line argument:**
 ```bash
@@ -168,9 +170,9 @@ NO: CONNECTION_REFUSED: Proxy server refused the connection
 
 ## Troubleshooting
 
-### "Dynamic Loading Error: Win32 error 126"
+### "Dynamic Loading Error"
 - Ensure `prebuilt-tdlib` package is installed: `npm install prebuilt-tdlib`
-- On Windows, the `tdjson.dll` will be automatically downloaded
+- On Windows, the `tdjson.dll` will be automatically downloaded (Win32 error 126)
 - On Linux with [nvm](https://github.com/nvm-sh/nvm) it couldn't find `libtdjson.so` without setting `LD_LIBRARY_PATH` like this:
 
 ```bash

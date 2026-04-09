@@ -7,6 +7,8 @@ const tdl = require('tdl');
 const PING_TIMEOUT = 5; // 5 seconds
 const LOG_VERBOSITY = 0;  // TDLib log verbosity level
 
+const { normalizeSecret, buildMtprotoLink, MTPROTO_LINK_REGEX } = require('./mtproto');
+
 
 // ? Is that a gpt moment or why we fallback to system
 // Configure tdl to use prebuilt TDLib
@@ -26,41 +28,41 @@ const proxyArg = args.find(arg => arg !== '--debug');
 // Parse proxy URL from tg:// or https://t.me/proxy format
 function parseProxyUrl(url) {
   // support mtproto: tg://proxy?server=... or https://t.me/proxy?server=...&secret=...
-  const mtprotoTg = /^tg:\/\/proxy\?/;
-  const mtprotoHttp = /^https?:\/\/(www\.)?t\.me\/proxy\?/;
   // support socks: https://t.me/socks?server=... or tg://socks?server=...
-  const socksTg = /^tg:\/\/socks\?/;
-  const socksHttp = /^https?:\/\/(www\.)?t\.me\/socks\?/;
+  const params = new URLSearchParams((url.split('?')[1]) || '');
 
-  if (mtprotoTg.test(url) || mtprotoHttp.test(url)) {
-    const params = new URLSearchParams(url.split('?')[1]);
+  const parsePort = (value) => {
+    if (!value) return NaN;
+    const p = parseInt(value, 10);
+    return Number.isFinite(p) ? p : NaN;
+  };
+
+  if (MTPROTO_LINK_REGEX.test(url)) {
     const server = params.get('server');
-    const port = parseInt(params.get('port'), 10);
+    const port = parsePort(params.get('port'));
     const secret = params.get('secret');
 
     if (!server || !port || !secret) {
       throw new Error('Missing required parameters for MTProto proxy: server, port, or secret');
     }
 
-    if (isNaN(port) || port < 1 || port > 65535) {
+    if (port < 1 || port > 65535) {
       throw new Error('Invalid port number');
     }
 
     return { server, port, secret, proxyType: 'mtproto' };
   }
 
-  if (socksTg.test(url) || socksHttp.test(url)) {
-    const params = new URLSearchParams(url.split('?')[1]);
+  if (SOCKS_LINK_REGEX.test(url)) {
     const server = params.get('server');
-    const port = parseInt(params.get('port'), 10);
-    // username/password may be provided under several names
+    const port = parsePort(params.get('port'));
     const username = params.get('username') || params.get('user') || params.get('login') || params.get('bot') || null;
     const password = params.get('password') || params.get('pass') || null;
 
     if (!server || !port) {
       throw new Error('Missing required parameters for SOCKS proxy: server or port');
     }
-    if (isNaN(port) || port < 1 || port > 65535) {
+    if (port < 1 || port > 65535) {
       throw new Error('Invalid port number');
     }
 
@@ -70,45 +72,7 @@ function parseProxyUrl(url) {
   throw new Error('Invalid proxy URL format');
 }
 
-// Normalize secret: detect hex vs base64, decode, convert to hex
-function normalizeSecret(secret) {
-  // Check if secret contains only hex characters
-  const hexPattern = /^[0-9a-fA-F]+$/;
-  const isHex = hexPattern.test(secret);
-
-  let bytes;
-  
-  if (isHex) {
-    // Already hex, convert to bytes then back to lowercase hex for consistency
-    if (secret.length % 2 !== 0) {
-      throw new Error('INVALID_SECRET');
-    }
-    try {
-      bytes = Buffer.from(secret, 'hex');
-    } catch (error) {
-      throw new Error('INVALID_SECRET');
-    }
-  } else {
-    // Treat as URL-safe Base64
-    // Normalize: - → +, _ → /
-    let normalized = secret.replace(/-/g, '+').replace(/_/g, '/');
-    
-    // Add padding to multiple of 4
-    const padding = normalized.length % 4;
-    if (padding !== 0) {
-      normalized += '='.repeat(4 - padding);
-    }
-
-    try {
-      bytes = Buffer.from(normalized, 'base64');
-    } catch (error) {
-      throw new Error('INVALID_SECRET');
-    }
-  }
-
-  // Convert bytes to lowercase hex string
-  return bytes.toString('hex').toLowerCase();
-}
+// normalizeSecret is now provided by ./mtproto
 
 // Extract detailed error message from TDLib error
 function extractErrorMessage(error) {
@@ -522,7 +486,8 @@ async function checkProxy(proxyUrl, options = {}) {
 }
 
 // Export main and helpers so other modules can call them programmatically
-module.exports = { main, checkProxy, PING_TIMEOUT };
+module.exports = { main, checkProxy, PING_TIMEOUT, normalizeSecret };
+module.exports.parseProxyUrl = parseProxyUrl;
 
 // If this file is executed directly, run main().
 if (require.main === module) {
